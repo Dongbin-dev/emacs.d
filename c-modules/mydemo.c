@@ -1,6 +1,7 @@
 /* mydemo.c --- a first Emacs dynamic module written in C. */
 
 #include <emacs-module.h>
+#include <stdint.h>
 #include <string.h>
 
 /* Every Emacs module must define this symbol so Emacs knows the module
@@ -23,7 +24,21 @@ Fmydemo_add (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
 {
   (void) nargs; (void) data;
   intmax_t a = env->extract_integer (env, args[0]);
+  if (env->non_local_exit_check (env) != emacs_funcall_exit_return)
+    return NULL;
   intmax_t b = env->extract_integer (env, args[1]);
+  if (env->non_local_exit_check (env) != emacs_funcall_exit_return)
+    return NULL;
+  if ((b > 0 && a > INTMAX_MAX - b) || (b < 0 && a < INTMAX_MIN - b))
+    {
+      emacs_value sym = env->intern (env, "overflow-error");
+      const char *msg = "integer overflow in mydemo-add";
+      emacs_value err = env->make_string (env, msg, (ptrdiff_t) strlen (msg));
+      emacs_value list_fn = env->intern (env, "list");
+      emacs_value data_args[] = { err };
+      env->non_local_exit_signal (env, sym, env->funcall (env, list_fn, 1, data_args));
+      return NULL;
+    }
   return env->make_integer (env, a + b);
 }
 

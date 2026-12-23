@@ -364,14 +364,32 @@ new one (named NAME#N via `my/vterm-next-name'-style numbering)."
 
 (defvar-local my/org-present--cookies nil
   "Face remaps to undo when the presentation stops.")
+(defvar-local my/org-present--saved nil
+  "Saved buffer and frame state to restore when the presentation stops.")
 
 (defun my/org-present-start ()
   "Enable slide styling when a presentation begins."
+  (require 'org-modern)
+  (require 'visual-fill-column)
+  (unless my/org-present--saved
+    (setq my/org-present--saved
+          `((frame      . ,(selected-frame))
+            (fullscreen . ,(frame-parameter nil 'fullscreen))
+            (org-modern . ,(bound-and-true-p org-modern-mode))
+            (vfc-mode   . ,(bound-and-true-p visual-fill-column-mode))
+            (vfc-width  . ,(if (local-variable-p 'visual-fill-column-width)
+                               (cons t visual-fill-column-width)
+                             (cons nil nil)))
+            (vfc-center . ,(if (local-variable-p 'visual-fill-column-center-text)
+                               (cons t visual-fill-column-center-text)
+                             (cons nil nil)))
+            (linum      . ,(bound-and-true-p linum-mode))
+            (text-scale . ,(if (bound-and-true-p text-scale-mode)
+                               text-scale-mode-amount
+                             0)))))
   ;; Go true fullscreen so the OS hides the title bar during the show.
   (unless (memq (frame-parameter nil 'fullscreen) '(fullscreen fullboth))
     (set-frame-parameter nil 'fullscreen 'fullboth))
-  (require 'org-modern)
-  (require 'visual-fill-column)
   (setq-local visual-fill-column-width 100
               visual-fill-column-center-text t)
   (visual-fill-column-mode 1)
@@ -381,6 +399,7 @@ new one (named NAME#N via `my/vterm-next-name'-style numbering)."
   ;; Turn src blocks into visible code cards (buffer-local, reverted on stop).
   ;; Also drop the italic on code comments — slanted monospace reads poorly on
   ;; a projector — and dim them slightly so the code itself stands out.
+  (mapc #'face-remap-remove-relative my/org-present--cookies)
   (setq my/org-present--cookies
         (list (face-remap-add-relative 'org-block 'my/org-present-block)
               (face-remap-add-relative 'org-block-begin-line 'my/org-present-block-delim)
@@ -397,14 +416,31 @@ new one (named NAME#N via `my/vterm-next-name'-style numbering)."
 
 (defun my/org-present-stop ()
   "Revert slide styling when a presentation ends."
-  (org-modern-mode -1)
-  (visual-fill-column-mode -1)
-  (mapc #'face-remap-remove-relative my/org-present--cookies)
-  (setq my/org-present--cookies nil)
-  (when (bound-and-true-p global-linum-mode) (linum-mode 1))
-  (text-scale-set 0)
-  ;; Leave fullscreen; back to the normal maximized frame (title bar returns).
-  (set-frame-parameter nil 'fullscreen 'maximized))
+  (let ((saved my/org-present--saved))
+    (setq my/org-present--saved nil)
+    (org-modern-mode (if (alist-get 'org-modern saved) 1 -1))
+    (let ((w (alist-get 'vfc-width saved))
+          (c (alist-get 'vfc-center saved)))
+      (if (car w)
+          (setq-local visual-fill-column-width (cdr w))
+        (kill-local-variable 'visual-fill-column-width))
+      (if (car c)
+          (setq-local visual-fill-column-center-text (cdr c))
+        (kill-local-variable 'visual-fill-column-center-text)))
+    (if (alist-get 'vfc-mode saved)
+        (progn
+          (visual-fill-column-mode 1)
+          (when (fboundp 'visual-fill-column-adjust)
+            (visual-fill-column-adjust)))
+      (visual-fill-column-mode -1))
+    (mapc #'face-remap-remove-relative my/org-present--cookies)
+    (setq my/org-present--cookies nil)
+    (when (fboundp 'linum-mode)
+      (linum-mode (if (alist-get 'linum saved) 1 -1)))
+    (text-scale-set (or (alist-get 'text-scale saved) 0))
+    (let ((frame (alist-get 'frame saved)))
+      (when (frame-live-p frame)
+        (set-frame-parameter frame 'fullscreen (alist-get 'fullscreen saved))))))
 
 (with-eval-after-load 'org-tree-slide
   (add-hook 'org-tree-slide-play-hook #'my/org-present-start)

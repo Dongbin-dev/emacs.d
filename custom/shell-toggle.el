@@ -143,13 +143,12 @@ Stores the window cofiguration before creating and/or switching window."
 	(cd-command
 	 ;; Find out which directory we are in (the method differs for
 	 ;; different buffers)
-	 (or (and make-cd 
-		  (buffer-file-name)
-		  (file-name-directory (buffer-file-name))
-		  (concat "cd " (file-name-directory (buffer-file-name))))
-	     (and make-cd
-		  list-buffers-directory
-		  (concat "cd " list-buffers-directory)))))
+	 (let ((dir (and make-cd
+			 (or (and (buffer-file-name)
+				  (file-name-directory (buffer-file-name)))
+			     list-buffers-directory))))
+	   (when dir
+	     (concat "cd " (shell-quote-argument dir))))))
 
     ;; Switch to an existin shell if one exists, otherwise switch to another
     ;; window and start a new shell

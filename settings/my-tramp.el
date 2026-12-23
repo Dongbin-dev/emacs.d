@@ -39,19 +39,26 @@
 
 ;; --- Convenience ------------------------------------------------------------
 ;; `C-c f' -> prompt for a host from your ssh config, then find-file there.
+(defun my-tramp--ssh-config-hosts (&optional file)
+  "Return concrete host aliases defined in SSH config FILE (default ~/.ssh/config)."
+  (let ((config (or file "~/.ssh/config")))
+    (when (file-exists-p config)
+      (with-temp-buffer
+        (insert-file-contents config)
+        (let ((case-fold-search t)
+              hosts)
+          (goto-char (point-min))
+          (while (re-search-forward
+                  "^[ \t]*Host\\(?:[ \t]+\\|[ \t]*=[ \t]*\\)\\(.*\\)$" nil t)
+            (dolist (token (split-string (match-string 1) "[ \t]+" t))
+              (unless (string-match-p "[*?!]" token)
+                (push token hosts))))
+          (delete-dups (nreverse hosts)))))))
+
 (defun my-tramp-find-file-on-host (host)
   "Prompt for HOST (completing over ~/.ssh/config) and open a file there."
   (interactive
-   (list (completing-read
-          "SSH host: "
-          (when (file-exists-p "~/.ssh/config")
-            (with-temp-buffer
-              (insert-file-contents "~/.ssh/config")
-              (let (hosts)
-                (goto-char (point-min))
-                (while (re-search-forward "^Host \\([^*[:space:]]+\\)" nil t)
-                  (push (match-string 1) hosts))
-                (nreverse hosts)))))))
+   (list (completing-read "SSH host: " (my-tramp--ssh-config-hosts))))
   (find-file (read-file-name (format "Find file on %s: " host)
                              (format "/ssh:%s:" host))))
 

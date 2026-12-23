@@ -123,19 +123,23 @@ Also wait while Claude repaints in full after a resize."
 ;; conversation once, at the new size.  What the shell printed before Claude
 ;; started is written back above it first, as plain text.
 ;;
-;; The erase waits until a frame shows that Claude draws everything: it must
-;; start with Claude's banner, then the conversation's first row as the
-;; buffer has it.  Other frames, such as one Claude sent before it got
-;; SIGCONT, go to the terminal as they are.  A redraw that starts with the
-;; banner but leaves rows out gets no erase either, so the old text stays,
-;; and the redraw then shows below it.  When Claude draws everything again by
-;; itself, as when the conversation gets shorter than the screen, its old
-;; rows stay above the new banner; the text written back above Claude leaves
-;; out such a copy when all its rows come again below the banner.
+;; The erase waits until a complete synchronized frame (ESC[?2026h ...
+;; ESC[?2026l) shows that Claude drew everything: it must start with Claude's
+;; banner and cover the conversation rows below the buffer's last banner.
+;; Incomplete/interrupted frames and redraws that leave rows out get no erase,
+;; so the old scrollback stays, and the redraw then shows below it.  When
+;; Claude draws everything again by itself, as when the conversation gets
+;; shorter than the screen, its old rows stay above the new banner; the text
+;; written back above Claude leaves out such a copy when all its rows come
+;; again below the banner.
 
 (defvar my/vterm-resize-delay 0.3
   "Seconds a new size must last before it reaches Claude.
 Changes that end sooner, such as a buffer preview, are skipped.")
+
+(defvar my/vterm-repaint-max-bytes (* 4 1024 1024)
+  "Maximum bytes to buffer for a single SIGCONT redraw frame.
+If a frame exceeds this before ending, feed it without erasing scrollback.")
 
 (defvar-local my/vterm--size nil
   "Terminal size (COLS . ROWS) last set for this vterm.")
@@ -156,7 +160,13 @@ Changes that end sooner, such as a buffer preview, are skipped.")
   "Last bytes of the previous output chunk, for sequences split across reads.
 Long enough for a word with color changes inside, such as \"Compacting\".")
 (defvar-local my/vterm--repaint-held nil
-  "Output held back in a repaint until it shows whether Claude redraws it all.")
+  "Reversed list of output chunks held back until a redraw frame completes.")
+(defvar-local my/vterm--repaint-held-bytes 0
+  "Total bytes currently stored in `my/vterm--repaint-held'.")
+(defvar-local my/vterm--repaint-holding-banner nil
+  "Non-nil while `my/vterm--repaint-held' buffers a banner frame.")
+(defvar-local my/vterm--repaint-held-tail ""
+  "Last 7 bytes of `my/vterm--repaint-held', to spot split ESC[?2026l markers.")
 (defvar-local my/vterm--repaint-hold-timer nil
   "Timer that feeds `my/vterm--repaint-held' if no more output comes.")
 (defvar-local my/vterm--repaint-orig nil
@@ -248,47 +258,182 @@ also finds it under sandbox/wrapper processes."
   "How a frame starts that draws everything from the top: with Claude's
 banner, and no cursor moves before it other than to a column.")
 
+(defconst my/vterm--box-rule-regexp "[─━═]\\{4,\\}"
+  "Horizontal rule runs whose length changes when the terminal width changes.")
+
+(defconst my/vterm--box-only-regexp "\\`[╭╮╰╯├┤┬┴┼─━═│┃]+\\'"
+  "Pure box-drawing border rows with no conversation text.")
+
+(defconst my/vterm--collapse-row-regexp
+  "\\`…\\+\\([0-9]+\\)lines\\(?:([^)]*)\\)?\\'"
+  "Bare row showing a collapsed tool or command output block.")
+
+(defconst my/vterm--collapse-at-regexp
+  "…\\+\\([0-9]+\\)lines\\(?:([^)]*)\\)?"
+  "Collapsed output marker inside concatenated bare conversation text.")
+
+(defconst my/vterm--truncated-row-regexp "\\`\\.\\.\\.[0-9]+rowsarenotshown"
+  "Claude's marker when a redraw omits rows (>128M cells).")
+
 (defun my/vterm--bare (text)
   "TEXT without spaces, to compare rows that Claude spaced differently."
   (replace-regexp-in-string "[ \t\r\u00a0]+" "" text))
 
-(defun my/vterm--bare-output (raw)
-  "The text that output RAW writes on a row, without spaces or escapes."
-  (my/vterm--bare
-   (replace-regexp-in-string
-    "\e\\(?:\\][^\a\e]*\\(?:\a\\|\e\\\\\\)?\\|\\[[0-9;:?<=>]*[ -/]*[@-~]\\|[^][]\\)"
-    "" (if (multibyte-string-p raw)
-           raw
-         (decode-coding-string raw 'utf-8-unix t)))))
+(defun my/vterm--norm-row (row)
+  "Normalize bare ROW by removing width-dependent box rules."
+  (let ((s (replace-regexp-in-string my/vterm--box-rule-regexp "" row)))
+    (if (string-match-p my/vterm--box-only-regexp s) "" s)))
 
-(defun my/vterm--first-row (rows)
-  "The first of ROWS after the banner and the blank rows below it, or nil.
-ROWS are bare (see `my/vterm--bare') and start at the banner."
-  (while (and rows (not (string-empty-p (car rows)))) (pop rows))
-  (while (and rows (string-empty-p (car rows))) (pop rows))
-  (car rows))
+(defun my/vterm--strip-chrome (lines)
+  "Return LINES without Claude's trailing spinner, tip, and prompt box.
+Only searches the bottom viewport so rules earlier in the conversation are
+not mistaken for the prompt box."
+  (let* ((rows (or (and my/vterm--size (cdr my/vterm--size)) 50))
+         (n (length lines))
+         (offset (max 0 (- n rows)))
+         (tail (nthcdr offset lines))
+         (chrome (my/vterm--chrome-start tail)))
+    (if chrome
+        (cl-subseq lines 0 (+ offset chrome))
+      lines)))
 
-(defun my/vterm--conversation-first-row ()
-  "The first row of the conversation below Claude's last banner here.
-Returns \"\" if a banner is present with no conversation rows below it,
-or nil if no banner is present in the buffer (e.g. scrolled past
-`vterm-max-scrollback')."
+(defun my/vterm--extract-conv-rows (lines)
+  "Extract normalized non-empty bare conversation rows from LINES.
+LINES start at Claude's banner row; banner rows and trailing prompt chrome
+are dropped."
+  (let ((bare (mapcar #'my/vterm--bare (my/vterm--strip-chrome lines))))
+    (while (and bare (not (string-empty-p (car bare)))) (pop bare))
+    (while (and bare (string-empty-p (car bare))) (pop bare))
+    (let (out)
+      (dolist (r bare)
+        (let ((nr (my/vterm--norm-row r)))
+          (unless (string-empty-p nr)
+            (push nr out))))
+      (nreverse out))))
+
+(defun my/vterm--buffer-conv-rows ()
+  "Conversation rows below Claude's last banner in the current buffer.
+Returns `no-banner' if no banner remains in the buffer (e.g. scrolled past
+`vterm-max-scrollback'), or a list of normalized bare rows (possibly nil)."
   (save-excursion
     (goto-char (point-max))
-    (when (re-search-backward my/vterm--banner-regexp nil t)
-      (let (rows)
-        (while (and (not (eobp)) (< (length rows) 50))
-          (push (my/vterm--bare (buffer-substring-no-properties
-                                 (point) (line-end-position)))
-                rows)
-          (forward-line 1))
-        (or (my/vterm--first-row (nreverse rows)) "")))))
+    (if (not (re-search-backward my/vterm--banner-regexp nil t))
+        'no-banner
+      (let* ((end (if (and (> (point-max) (point))
+                           (eq (char-before (point-max)) ?\n))
+                      (1- (point-max))
+                    (point-max)))
+             (lines (split-string (buffer-substring-no-properties (point) end)
+                                  "\n")))
+        (my/vterm--extract-conv-rows lines)))))
+
+(defun my/vterm--frame-conv-rows (frame)
+  "Extract normalized non-empty bare conversation rows from raw FRAME."
+  (let* ((decoded (if (multibyte-string-p frame)
+                      frame
+                    (decode-coding-string frame 'utf-8-unix t)))
+         (plain (replace-regexp-in-string
+                 "\e\\(?:\\][^\a\e]*\\(?:\a\\|\e\\\\\\)?\\|\\[[0-9;:?<=>]*[ -/]*[@-~]\\|[^][]\\)"
+                 "" decoded)))
+    (my/vterm--extract-conv-rows (split-string plain "\n"))))
 
 (defun my/vterm--same-row (a b)
   "Non-nil if bare rows A and B start the same: up to the shorter one, or 30
 characters, as rows wrap and get cut at other places after a width change."
   (let ((n (min 30 (length a) (length b))))
     (and (> n 0) (string= (substring a 0 n) (substring b 0 n)))))
+
+(defun my/vterm--collapse-at (text pos)
+  "If TEXT at POS starts with a Claude collapse marker, return (COUNT . END)."
+  (when (and (< pos (length text))
+             (string-match my/vterm--collapse-at-regexp text pos)
+             (= (match-beginning 0) pos))
+    (cons (string-to-number (match-string 1 text)) (match-end 0))))
+
+(defun my/vterm--prefix-before-collapse (row text pos)
+  "If TEXT at POS matches a prefix of ROW right before a collapse marker,
+return (COUNT . MARKER-END).
+Narrowing the terminal can wrap the last preview row of a collapsed output
+so its tail moves into \"… +N lines\"."
+  (when (and (< pos (length text))
+             (string-match my/vterm--collapse-at-regexp text pos))
+    (let* ((col-beg (match-beginning 0))
+           (prefix-len (- col-beg pos)))
+      (when (and (> prefix-len 0)
+                 (< prefix-len (length row))
+                 (string= (substring row 0 prefix-len)
+                          (substring text pos col-beg)))
+        (cons (string-to-number (match-string 1 text))
+              (match-end 0))))))
+
+(defun my/vterm--redraw-covers-p (old-rows new-rows)
+  "Non-nil if NEW-ROWS preserves all conversation rows in OLD-ROWS.
+Accounts for line re-wrapping across width changes, a single pre-SIGCONT
+viewport overlap seam, and tool/command blocks collapsed into
+\"… +N lines (ctrl+o to expand)\"."
+  (cond
+   ((cl-some (lambda (r) (string-match-p my/vterm--truncated-row-regexp r))
+             new-rows)
+    nil)
+   ((null old-rows) t)
+   ((null new-rows) nil)
+   ((and (not (string-match-p my/vterm--collapse-row-regexp (car old-rows)))
+         (not (my/vterm--same-row (car old-rows) (car new-rows))))
+    nil)
+   (t
+    (let ((new-text (mapconcat #'identity new-rows ""))
+          (pos 0)
+          (rewinds 0)
+          (collapse-left 0)
+          (collapse-end nil)
+          (ok t))
+      (dolist (r old-rows)
+        (when ok
+          (cond
+           ;; A collapse-count row in OLD ("…+17lines") may change count on
+           ;; width resize ("…+18lines") or be expanded in NEW.
+           ((string-match-p my/vterm--collapse-row-regexp r)
+            (let ((end (or collapse-end
+                           (cdr (my/vterm--collapse-at new-text pos)))))
+              (setq collapse-left 0
+                    collapse-end nil)
+              (when end (setq pos end))))
+           ;; Currently skipping rows absorbed by a collapse marker in NEW;
+           ;; never swallow top-level turn/command boundaries.
+           ((and (> collapse-left 0)
+                 (not (string-match-p "\\`[❯⏺✻!]" r))
+                 (not (eql (string-search r new-text collapse-end) collapse-end)))
+            (setq collapse-left (1- collapse-left)))
+           (t
+            (when collapse-end
+              (setq pos collapse-end
+                    collapse-left 0
+                    collapse-end nil))
+            (let ((found (string-search r new-text pos)))
+              (cond
+               (found
+                (setq pos (+ found (length r))))
+               ;; NEW collapsed an expanded block (or wrapped the tail of its
+               ;; last preview row into a collapse marker) right at POS.
+               ((and (not (string-match-p "\\`[❯⏺✻!]" r))
+                     (let ((col (or (my/vterm--collapse-at new-text pos)
+                                    (my/vterm--prefix-before-collapse
+                                     r new-text pos))))
+                       (when col
+                         (setq collapse-left (1- (max 1 (* 2 (car col))))
+                               collapse-end (cdr col))
+                         t))))
+               ;; At most one backward seam rewind for pre-SIGCONT viewport
+               ;; duplication (SIGWINCH redrew the bottom screen before SIGCONT).
+               ((and (< rewinds 1)
+                     (let ((back (string-search r new-text 0)))
+                       (when (and back (< back pos))
+                         (cl-incf rewinds)
+                         (setq pos (+ back (length r)))
+                         t))))
+               (t
+                (setq ok nil))))))))
+      ok))))
 
 (defun my/vterm--set-pty-size (size)
   "Give the terminal and its pty SIZE, (COLS . ROWS)."
@@ -353,14 +498,26 @@ size, so the next adjustment holds it back again."
     (let ((my/vterm--apply-now buf))
       (window--adjust-process-windows))))
 
+(defun my/vterm--repaint-clear-held ()
+  "Reset the held-frame accumulator for the current buffer."
+  (when (timerp my/vterm--repaint-hold-timer)
+    (cancel-timer my/vterm--repaint-hold-timer))
+  (setq my/vterm--repaint-held nil
+        my/vterm--repaint-held-bytes 0
+        my/vterm--repaint-holding-banner nil
+        my/vterm--repaint-held-tail ""
+        my/vterm--repaint-hold-timer nil))
+
 (defun my/vterm--repaint-step (state secs)
   "Move the repaint to STATE, and give up on it after SECS.
 States: `resized' while Claude repaints for the new size, `resumed'
-once it has SIGCONT, `painting' while its next frame comes in."
-  ;; Output held for a compaction goes first, so nothing overtakes it.
+once it has SIGCONT."
+  ;; Output held for a compaction or earlier repaint step goes first.
   (when my/vterm--compact-held
     (let ((my/vterm--compact-no-repaint t))
       (my/vterm--compact-release (current-buffer))))
+  (when my/vterm--repaint-held
+    (my/vterm--repaint-flush (current-buffer)))
   (when (timerp my/vterm--repaint-timer)
     (cancel-timer my/vterm--repaint-timer))
   (setq my/vterm--repaint state
@@ -396,8 +553,7 @@ the repaint after a resize."
                            (and compacting (null my/vterm--compacting)))
                  (my/vterm--offscreen-check s tail-len))))
             ('resumed
-             (my/vterm--repaint-resumed orig process
-                                        (concat my/vterm--repaint-held input)))
+             (my/vterm--repaint-resumed orig process input))
             (_ (funcall orig process input)
                (my/vterm--repaint-watch buf s tail-len))))))))
 
@@ -409,108 +565,167 @@ the repaint after a resize."
         (vterm--write-input vterm--term (substring str i end))
         (setq i end)))))
 
-(defun my/vterm--repaint-resumed (orig process data)
-  "Feed DATA with ORIG while waiting for Claude to draw everything again.
-Erase everything just before the frame that does, once its start shows it;
-hold back an end of DATA that is too short to tell."
+(defun my/vterm--feed-chunks (orig process str)
+  "Feed STR to ORIG/PROCESS in 16 KB chunks so C's stack VLA never overflows."
+  (let ((len (length str)) (i 0))
+    (while (< i len)
+      (let ((end (min len (+ i 16384))))
+        (funcall orig process (substring str i end))
+        (setq i end)))))
+
+(defun my/vterm--repaint-resumed (orig process input)
+  "Feed INPUT with ORIG while waiting for Claude to draw everything again.
+Buffer an identified banner frame until its closing ESC[?2026l arrives, and
+erase scrollback only once the complete frame is verified to cover the
+existing conversation rows."
   (when (timerp my/vterm--repaint-hold-timer)
     (cancel-timer my/vterm--repaint-hold-timer))
-  (setq my/vterm--repaint-held nil
-        my/vterm--repaint-hold-timer nil
+  (setq my/vterm--repaint-hold-timer nil
         my/vterm--repaint-orig (cons orig process))
-  (let ((fed 0) (pos 0) hold begin)
-    (while (and pos (setq begin (string-search "\e[?2026h" data pos)))
-      ;; Feed what comes before the frame, so the buffer is up to date.
-      (funcall orig process (substring data fed begin))
-      (setq fed begin)
-      (let ((verdict (my/vterm--redraw-verdict data begin)))
-        (pcase verdict
-          ('wait (setq hold begin pos nil))
-          ('no (setq pos (1+ begin)))
-          ('yes
-           ;; Clear any buffered partial escape/UTF-8 sequence from before the
-           ;; erase, and reset SGR + scroll region before writing pre-text.
-           (setq vterm--undecoded-bytes nil)
-           (if (eq my/vterm--repaint-pre :keep)
-               (vterm--write-input vterm--term "\e[0m\e[r\e[H\e[2J")
-             (vterm--write-input vterm--term "\e[0m\e[r\e[H\e[2J\e[3J")
-             (my/vterm--write-chunks my/vterm--repaint-pre))
-           (cl-incf my/vterm--repaint-seq)
-           (my/vterm--repaint-step 'painting 5)
-           (setq my/vterm--repaint-lines 0)
-           (funcall orig process (substring data begin))
-           (my/vterm--repaint-watch (current-buffer) data begin)
-           (setq fed (length data) pos nil))
-          ((or 'partial 'no-banner)
-           ;; Erasing would lose rows (redraw left rows out, or banner scrolled
-           ;; past `vterm-max-scrollback'): let it draw below without wiping.
-           (when (eq verdict 'partial)
-             (message "vterm: Claude's redraw left rows out; kept the old text"))
-           (funcall orig process (substring data begin))
-           (my/vterm--repaint-done (current-buffer))
-           (setq fed (length data) pos nil)))))
-    (when pos
-      ;; An end that may be the start of a frame.
-      (setq hold (max fed (- (length data)
-                             (my/vterm--prefix-length data "\e[?2026h")))))
-    (when (< fed (or hold (length data)))
-      (funcall orig process (substring data fed hold)))
-    (when (and hold (< hold (length data)))
-      (setq my/vterm--repaint-held (substring data hold)
-            my/vterm--repaint-hold-timer
-            (run-with-timer 0.2 nil #'my/vterm--repaint-flush
-                            (current-buffer))))))
+  (let ((data nil))
+    (if my/vterm--repaint-holding-banner
+        ;; Fast O(len(input)) path while accumulating a banner frame.
+        (let ((probe (concat my/vterm--repaint-held-tail input)))
+          (push input my/vterm--repaint-held)
+          (cl-incf my/vterm--repaint-held-bytes (length input))
+          (setq my/vterm--repaint-held-tail
+                (substring probe (max 0 (- (length probe) 7))))
+          (if (and (not (string-search "\e[?2026l" probe))
+                   (not (string-search "\e[?2026h" probe))
+                   (<= my/vterm--repaint-held-bytes my/vterm-repaint-max-bytes))
+              (setq my/vterm--repaint-hold-timer
+                    (run-with-timer 1.0 nil #'my/vterm--repaint-hold-timeout
+                                    (current-buffer)))
+            (setq data (apply #'concat (nreverse my/vterm--repaint-held)))
+            (my/vterm--repaint-clear-held)))
+      (setq data (if my/vterm--repaint-held
+                     (apply #'concat (nreverse (cons input my/vterm--repaint-held)))
+                   input))
+      (my/vterm--repaint-clear-held))
+    (when data
+      (let ((fed 0) (pos 0) hold hold-banner begin)
+        (while (and pos (setq begin (string-search "\e[?2026h" data pos)))
+          ;; Feed what comes before the frame, so the buffer is up to date.
+          (when (< fed begin)
+            (my/vterm--feed-chunks orig process (substring data fed begin))
+            (setq fed begin))
+          (let ((verdict (my/vterm--redraw-verdict data begin)))
+            (pcase verdict
+              ('wait-prefix (setq hold begin hold-banner nil pos nil))
+              ('wait-frame  (setq hold begin hold-banner t pos nil))
+              ('no          (setq pos (1+ begin)))
+              ('yes
+               ;; Clear any buffered partial escape/UTF-8 sequence from before
+               ;; the erase, and reset SGR + scroll region before writing
+               ;; pre-text.  The complete frame is already in DATA.
+               (setq vterm--undecoded-bytes nil)
+               (if (eq my/vterm--repaint-pre :keep)
+                   (vterm--write-input vterm--term "\e[0m\e[r\e[H\e[2J")
+                 (vterm--write-input vterm--term "\e[0m\e[r\e[H\e[2J\e[3J")
+                 (my/vterm--write-chunks my/vterm--repaint-pre))
+               (cl-incf my/vterm--repaint-seq)
+               (my/vterm--feed-chunks orig process (substring data begin))
+               (my/vterm--repaint-done (current-buffer))
+               (setq fed (length data) pos nil))
+              ((or 'partial 'no-banner 'too-large)
+               ;; Erasing would risk losing rows (redraw left rows out, exceeded
+               ;; buffer cap, or banner scrolled past `vterm-max-scrollback'):
+               ;; let it draw below without wiping scrollback.
+               (when (memq verdict '(partial too-large))
+                 (message "vterm: Claude's redraw left rows out; kept the old text"))
+               (my/vterm--feed-chunks orig process (substring data begin))
+               (my/vterm--repaint-done (current-buffer))
+               (setq fed (length data) pos nil)))))
+        (when pos
+          ;; An end that may be the start of a frame.
+          (setq hold (max fed (- (length data)
+                                 (my/vterm--prefix-length data "\e[?2026h")))))
+        (when (< fed (or hold (length data)))
+          (my/vterm--feed-chunks orig process (substring data fed hold)))
+        (when (and hold (< hold (length data)))
+          (let ((tail (substring data hold)))
+            (setq my/vterm--repaint-held (list tail)
+                  my/vterm--repaint-held-bytes (length tail)
+                  my/vterm--repaint-holding-banner hold-banner
+                  my/vterm--repaint-held-tail
+                  (if hold-banner
+                      (substring tail (max 0 (- (length tail) 7)))
+                    ""))
+            (when hold-banner
+              ;; Give a large banner frame up to 5s total to finish.
+              (when (timerp my/vterm--repaint-timer)
+                (cancel-timer my/vterm--repaint-timer))
+              (setq my/vterm--repaint-timer
+                    (run-with-timer 5 nil #'my/vterm--repaint-done
+                                    (current-buffer))))
+            (setq my/vterm--repaint-hold-timer
+                  (run-with-timer (if hold-banner 1.0 0.2) nil
+                                  #'my/vterm--repaint-hold-timeout
+                                  (current-buffer)))))))))
 
 (defun my/vterm--redraw-verdict (data begin)
-  "Whether the frame at BEGIN in DATA has Claude draw everything from the top.
-`yes' if it starts with Claude's banner, then the conversation's first row as
-the buffer has it; this also sets `my/vterm--repaint-pre'.  `no-banner' if no
-banner remains in the buffer (scrolled past `vterm-max-scrollback').  `partial'
-if it starts with the banner but another row.  `no' if it doesn't start with
-the banner.  `wait' if DATA ends too soon to tell."
-  (let* ((limit (min (length data) (+ begin 16384)))
-         (stop (string-search "\e[?2026l" data begin))
-         (ended (and stop (< stop limit)))
-         (frame (substring data begin (if ended stop limit))))
+  "Whether the frame at BEGIN in DATA safely replaces Claude's scrollback.
+`yes' if it is a complete synchronized frame (closed by ESC[?2026l), starts
+with Claude's banner, and covers all conversation rows below the buffer's
+last banner; this also sets `my/vterm--repaint-pre'.  `no-banner' if no
+banner remains in the buffer.  `partial' if a complete banner frame omits
+rows.  `too-large' if an unclosed banner frame exceeds
+`my/vterm-repaint-max-bytes'.  `no' if it does not start with the banner or
+was superseded by another ESC[?2026h before closing.  `wait-prefix' or
+`wait-frame' if more output is needed."
+  (let* ((stop (string-search "\e[?2026l" data begin))
+         (next-begin (string-search "\e[?2026h" data (1+ begin)))
+         (head-end (min (or stop (length data)) (+ begin 1024)))
+         (head (substring data begin head-end)))
     (cond
-     ((not (string-match-p my/vterm--redraw-start-regexp frame))
-      (if (or ended (string-search "\n" frame) (>= (length frame) 1024))
+     ;; Unclosed frame superseded by a new synchronized frame start.
+     ((and next-begin (or (null stop) (< next-begin stop)))
+      'no)
+     ((not (string-match-p my/vterm--redraw-start-regexp head))
+      (if (or stop (string-search "\n" head) (>= (length head) 1024))
           'no
-        'wait))
-     ;; Only the screen gets erased: the frame redraws all of it.
+        'wait-prefix))
+     ;; Matched banner start: never erase until ESC[?2026l arrives.
+     ((and (null stop) (> (- (length data) begin) my/vterm-repaint-max-bytes))
+      'too-large)
+     ((null stop)
+      'wait-frame)
+     ;; Only the screen gets erased (tall compaction): frame is complete.
      ((eq my/vterm--repaint-pre :keep) 'yes)
      (t
-      (let* ((rows (split-string frame "\n"))
-             (first (my/vterm--first-row
-                     (mapcar #'my/vterm--bare-output (if ended rows (butlast rows))))))
-        (if (and (null first) (not ended) (< (length frame) 16384))
-            'wait
-          ;; Show everything first, so the last banner is found even when
-          ;; Claude has just drawn it.
-          (let ((inhibit-read-only t))
-            (vterm--redraw vterm--term))
-          (let ((shown (my/vterm--conversation-first-row)))
-            (cond
-             ((null shown) 'no-banner)
-             ((or (string-empty-p shown)
-                  (and first (my/vterm--same-row first shown)))
-              (setq my/vterm--repaint-pre (my/vterm--pre-claude-output))
-              'yes)
-             (t 'partial)))))))))
+      ;; Redraw first so the buffer reflects everything fed before BEGIN.
+      (let ((inhibit-read-only t))
+        (vterm--redraw vterm--term))
+      (let ((old-rows (my/vterm--buffer-conv-rows)))
+        (cond
+         ((eq old-rows 'no-banner) 'no-banner)
+         ((my/vterm--redraw-covers-p
+           old-rows
+           (my/vterm--frame-conv-rows (substring data begin stop)))
+          (setq my/vterm--repaint-pre (my/vterm--pre-claude-output))
+          'yes)
+         (t 'partial)))))))
 
 (defun my/vterm--repaint-flush (buf)
-  "Feed the output held back in BUF's repaint as it is."
+  "Feed the output held back in BUF's repaint as it is, without erasing."
   (when (buffer-live-p buf)
     (with-current-buffer buf
-      (when (timerp my/vterm--repaint-hold-timer)
-        (cancel-timer my/vterm--repaint-hold-timer))
-      (let ((held my/vterm--repaint-held)
+      (let ((chunks (nreverse my/vterm--repaint-held))
             (orig (car my/vterm--repaint-orig))
             (process (cdr my/vterm--repaint-orig)))
-        (setq my/vterm--repaint-held nil
-              my/vterm--repaint-hold-timer nil)
-        (when (and held (process-live-p process))
-          (funcall orig process held))))))
+        (my/vterm--repaint-clear-held)
+        (when (and chunks (process-live-p process))
+          (dolist (chunk chunks)
+            (my/vterm--feed-chunks orig process chunk)))))))
+
+(defun my/vterm--repaint-hold-timeout (buf)
+  "Handle idle timeout on held repaint output in BUF without erasing."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (let ((was-banner my/vterm--repaint-holding-banner))
+        (my/vterm--repaint-flush buf)
+        (when was-banner
+          (my/vterm--repaint-done buf))))))
 
 (defun my/vterm--bare-rows (beg end)
   "The rows from BEG to END that aren't blank, bare (see `my/vterm--bare')."
@@ -577,16 +792,11 @@ below the last banner, as Claude draws those again."
         (cl-incf my/vterm--repaint-lines
                  (cl-count ?\n s :start from :end (or end (length s))))
         (when end
-          (cond
-           ;; Claude has drawn everything again.
-           ((eq my/vterm--repaint 'painting)
-            (my/vterm--repaint-done buf))
-           ;; It drew less than a screen: nothing went to the scrollback.
-           ((< my/vterm--repaint-lines (- rows 2))
-            (my/vterm--repaint-done buf))
-           (t
+          ;; If Claude drew less than a screen, nothing went to scrollback.
+          (if (< my/vterm--repaint-lines (- rows 2))
+              (my/vterm--repaint-done buf)
             (my/vterm--repaint-step 'resumed 2)
-            (signal-process (cdr my/vterm--claude-job) 'SIGCONT))))))))
+            (signal-process (cdr my/vterm--claude-job) 'SIGCONT)))))))
 
 (defun my/vterm--repaint-done (buf)
   "End the repaint in BUF and show the result."
@@ -709,7 +919,7 @@ S is INPUT with the end of the previous chunk in front of it."
               (unless (and header (< header end))
                 (setq tall t)))))
         (when (and held (process-live-p process))
-          (funcall orig process held))
+          (my/vterm--feed-chunks orig process held))
         ;; Claude drew only the end of its new conversation, so its banner
         ;; isn't in the buffer, and the next resize would erase everything
         ;; from before the compaction.  Have Claude draw it all now, below
@@ -899,31 +1109,46 @@ Quitting the search leaves copy mode again."
   (let ((focused (eq (frame-focus-state) t)))
     (unless (and focused (eq (window-buffer (selected-window)) buf))
       (message "[%s] %s" (buffer-name buf) msg)
-      (unless focused
-        (call-process "osascript" nil 0 nil "-e"
-                      (format "display notification %S with title %S"
-                              msg (concat "Emacs: " (buffer-name buf))))))))
+      (when (and (not focused) (eq system-type 'darwin))
+        (let ((osascript (executable-find "osascript")))
+          (when osascript
+            (condition-case err
+                (call-process osascript nil 0 nil
+                              "-e" "on run {msg, title}"
+                              "-e" "display notification msg with title title"
+                              "-e" "end run"
+                              "--" msg (concat "Emacs: " (buffer-name buf)))
+              (error
+               (message "vterm alert error: %s"
+                        (error-message-string err))))))))))
 
 (defun my/vterm--alert-filter (process input)
   "Before advice for `vterm--filter': report OSC 9 notifications."
-  (let ((buf (process-buffer process)))
-    (when (buffer-live-p buf)
-      (with-current-buffer buf
-        (let ((s (concat my/vterm--osc-tail input)) (from 0) open)
-          (when (string-search "\e]9;" s)
-            (while (string-match "\e]9;\\([^\a\e]*\\)\\(?:\a\\|\e\\\\\\)" s from)
-              (let ((msg (match-string 1 s)))
-                (setq from (match-end 0))
-                ;; OSC 9;4 is a progress report, not a notification.
-                (unless (string-prefix-p "4;" msg)
-                  (my/vterm--alert buf (decode-coding-string msg 'utf-8))))))
-          ;; Carry an unterminated OSC 9 over to the next chunk; otherwise
-          ;; just the last 3 bytes, in case "ESC]9;" itself was split.
-          (setq open (string-search "\e]9;" s from)
-                my/vterm--osc-tail
-                (if (and open (< (- (length s) open) 4096))
-                    (substring s open)
-                  (substring s (max from (- (length s) 3))))))))))
+  (condition-case err
+      (let ((buf (process-buffer process)))
+        (when (buffer-live-p buf)
+          (with-current-buffer buf
+            (let ((s (concat my/vterm--osc-tail input)) (from 0) open)
+              (when (string-search "\e]9;" s)
+                (while (string-match "\e]9;\\([^\a\e]*\\)\\(?:\a\\|\e\\\\\\)" s from)
+                  (let ((msg (match-string 1 s)))
+                    (setq from (match-end 0))
+                    ;; OSC 9;4 is a progress report, not a notification.
+                    (unless (string-prefix-p "4;" msg)
+                      (my/vterm--alert
+                       buf
+                       (if (multibyte-string-p msg)
+                           msg
+                         (decode-coding-string msg 'utf-8)))))))
+              ;; Carry an unterminated OSC 9 over to the next chunk; otherwise
+              ;; just the last 3 bytes, in case "ESC]9;" itself was split.
+              (setq open (string-search "\e]9;" s from)
+                    my/vterm--osc-tail
+                    (if (and open (< (- (length s) open) 4096))
+                        (substring s open)
+                      (substring s (max from (- (length s) 3)))))))))
+    (error
+     (message "vterm alert filter error: %s" (error-message-string err)))))
 
 (advice-add 'vterm--filter :before #'my/vterm--alert-filter)
 
