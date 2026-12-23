@@ -1,6 +1,7 @@
 # Installed / generated
 /elpa/
 /eln-cache/
+/tree-sitter/
 *.elc
 *.dylib
 /url/
@@ -13,6 +14,7 @@
 /recentf.eld
 /tramp
 /tramp-persistency.el
+/transient/
 /.mc-lists.el
 /custom/custom-local.el
 /custom/local.el

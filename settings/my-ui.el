@@ -45,9 +45,9 @@
 (add-hook 'ibuffer-mode-hook
           (lambda ()
             (setq ibuffer-filter-groups
-                  '(("*buffer*" (name . "\\*.*\\*"))
-                    ("vterm"    (mode . vterm-mode))
+                  '(("vterm"    (mode . vterm-mode))
                     ("dired"    (mode . dired-mode))
+                    ("*buffer*" (name . "\\*.*\\*"))
                     ("perl"     (or (mode . cperl-mode)
                                     (mode . sepia-mode)
                                     (mode . perl-mode)))

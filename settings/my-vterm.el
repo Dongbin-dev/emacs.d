@@ -343,10 +343,13 @@ While Claude runs, hold a new size back until it has lasted
       (setq my/vterm--size size)))))
 
 (defun my/vterm--resize-now (buf)
-  "The size held back in BUF has lasted: apply it, if its windows still want it."
+  "The size held back in BUF has lasted: apply it, if its windows still want it.
+If BUF isn't shown or is in copy mode now, nothing is applied; forget the
+size, so the next adjustment holds it back again."
   (when (buffer-live-p buf)
     (with-current-buffer buf
-      (setq my/vterm--resize-timer nil))
+      (setq my/vterm--resize-timer nil
+            my/vterm--wanted nil))
     (let ((my/vterm--apply-now buf))
       (window--adjust-process-windows))))
 
@@ -923,104 +926,6 @@ Quitting the search leaves copy mode again."
                   (substring s (max from (- (length s) 3))))))))))
 
 (advice-add 'vterm--filter :before #'my/vterm--alert-filter)
-
-;; --- Opt-in auto-approve for Cursor CLI (temporary workaround) ---------------
-;; Buffer-local minor mode (`M-x my/vterm-auto-yes-mode') that sends `y' when
-;; Cursor CLI's "Run (once) (y)" prompt is active at the bottom of the screen.
-;; Off by default; shown in the mode-line as " AutoYes".
-
-(defvar my/vterm-auto-yes-delay 0.25
-  "Seconds after output settles before checking for the approval prompt.")
-
-(defvar my/vterm-auto-yes-cooldown 1.5
-  "Minimum seconds between two automatic `y' presses in the same buffer.")
-
-(defvar-local my/vterm--auto-yes-timer nil
-  "Debounce timer checking the buffer for the approval prompt.")
-
-(defvar-local my/vterm--auto-yes-last 0
-  "Time the last automatic `y' was sent in this buffer.")
-
-(defvar my/vterm-auto-yes-mode)
-
-(defun my/vterm--auto-yes-prompt-p ()
-  "Return non-nil if Cursor CLI's Run (once) prompt is active on screen."
-  (save-excursion
-    (let* ((rows (or (cdr my/vterm--size) (window-body-height)))
-           (end (if (and (> (point-max) (point-min))
-                         (eq (char-before (point-max)) ?\n))
-                    (1- (point-max))
-                  (point-max))))
-      (goto-char end)
-      (forward-line (- 1 rows))
-      (let ((screen (substring-no-properties
-                     (filter-buffer-substring (line-beginning-position) end))))
-        (and (string-match
-              (concat "^[ \t]*Run this command\\(?: outside the sandbox\\)?\\?[ \t]*\n"
-                      "\\(\\(?:[^\n]*\n\\)\\{0,8\\}\\)"
-                      "[ \t]*→[ \t]+Run \\(?:outside sandbox \\)?(once)[ \t]+(y)[ \t]*\n"
-                      "\\(?:[^\n]*\n\\)\\{0,3\\}"
-                      "[ \t]*Skip & tell the agent what to do instead[ \t]+(esc or n)[ \t]*"
-                      "\\(?:\n[ \t]*\\(?:\\|ctrl\\+r to review [^\n]*\\|←/→ to switch approval[^\n]*\\|[─╰╯│]+\\)[ \t]*\\)*\\'")
-              screen)
-             ;; Check blocklist/delete-protection only inside the dialog reason.
-             (not (string-match-p
-                   "\\(?:In \\(?:team \\)?blocklist\\|Delete protection\\)"
-                   (match-string 1 screen))))))))
-
-(defun my/vterm--auto-yes-check (buf)
-  "Check BUF for Cursor CLI's approval prompt and send `y' once if active."
-  (when (buffer-live-p buf)
-    (with-current-buffer buf
-      (setq my/vterm--auto-yes-timer nil)
-      (when (and my/vterm-auto-yes-mode
-                 (not vterm-copy-mode)
-                 (not my/vterm--repaint)
-                 (process-live-p vterm--process))
-        (cond
-         (my/vterm--sync-frame
-          (setq my/vterm--auto-yes-timer
-                (run-with-timer 0.1 nil #'my/vterm--auto-yes-check buf)))
-         ((< (- (float-time) my/vterm--auto-yes-last) my/vterm-auto-yes-cooldown)
-          (let ((wait (+ (- my/vterm-auto-yes-cooldown
-                            (- (float-time) my/vterm--auto-yes-last))
-                         0.05)))
-            (setq my/vterm--auto-yes-timer
-                  (run-with-timer wait nil #'my/vterm--auto-yes-check buf))))
-         (t
-          (let ((inhibit-read-only t))
-            (vterm--redraw vterm--term))
-          (when (my/vterm--auto-yes-prompt-p)
-            (setq my/vterm--auto-yes-last (float-time))
-            (process-send-string vterm--process "y")
-            (message "[%s] auto-yes: sent y" (buffer-name buf)))))))))
-
-(defun my/vterm--auto-yes-schedule (process _input)
-  "After advice for `vterm--filter': throttle a prompt check when enabled.
-Uses a leading-edge timer (not cancel-and-restart) so a live spinner or
-background task redrawing every ~100 ms cannot starve the check."
-  (let ((buf (process-buffer process)))
-    (when (and (buffer-live-p buf)
-               (buffer-local-value 'my/vterm-auto-yes-mode buf))
-      (with-current-buffer buf
-        (unless (timerp my/vterm--auto-yes-timer)
-          (setq my/vterm--auto-yes-timer
-                (run-with-timer my/vterm-auto-yes-delay nil
-                                #'my/vterm--auto-yes-check buf)))))))
-
-(define-minor-mode my/vterm-auto-yes-mode
-  "Automatically send `y' to Cursor CLI's \"Run (once) (y)\" prompt in this vterm."
-  :lighter " AutoYes"
-  (unless (derived-mode-p 'vterm-mode)
-    (setq my/vterm-auto-yes-mode nil)
-    (user-error "my/vterm-auto-yes-mode is only for vterm buffers"))
-  (when (timerp my/vterm--auto-yes-timer)
-    (cancel-timer my/vterm--auto-yes-timer)
-    (setq my/vterm--auto-yes-timer nil))
-  (when my/vterm-auto-yes-mode
-    (my/vterm--auto-yes-check (current-buffer))))
-
-(advice-add 'vterm--filter :after #'my/vterm--auto-yes-schedule)
 
 (provide 'my-vterm)
 ;;; my-vterm.el ends here
