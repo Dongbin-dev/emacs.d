@@ -1,0 +1,12 @@
+;;; local.el.example --- template for machine-local settings  -*- lexical-binding: t; -*-
+;;
+;; Copy this file to `custom/local.el' (gitignored) for private or
+;; machine-specific settings, SSH shortcuts, or font-size overrides.
+
+;; Example: adjust default font size (130 = 13pt)
+;; (set-face-attribute 'default nil :height 140)
+
+;; Example: set the default starting directory for new vterm buffers
+;; (setq my/vterm-default-directory (expand-file-name "~/projects/"))
+
+;;; local.el.example ends here

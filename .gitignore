@@ -1,0 +1,26 @@
+# Installed / generated
+/elpa/
+/eln-cache/
+*.elc
+*.dylib
+/url/
+/server/
+# Per-machine state, history, and local overrides
+/auto-save-list/
+/backups/
+/history
+/places.eld
+/recentf.eld
+/tramp
+/tramp-persistency.el
+/.mc-lists.el
+/custom/custom-local.el
+/custom/local.el
+# Scratch, lock and auto-save files
+*scratch*
+.#*
+\#*#
+.DS_Store
+# Local review backups
+/review-backup-*
+*.bak*
