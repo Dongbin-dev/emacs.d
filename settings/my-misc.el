@@ -6,6 +6,7 @@
       whitespace-line-column 100)
 
 ;; Add Urban Dictionary to webjump (C-x g)
+(defvar webjump-sites)
 (with-eval-after-load 'webjump
   (add-to-list 'webjump-sites
                '("Urban Dictionary" .

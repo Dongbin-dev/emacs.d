@@ -184,14 +184,19 @@
          ([f3]           . highlight-symbol-next)
          ([(shift f3)]   . highlight-symbol-prev))
   :config
-  (setq highlight-symbol-idle-delay 0.5)
-  (defun highlight-symbol-mode-on ()
-    "Turn on `highlight-symbol-mode' in GUI frames."
-    (when (display-graphic-p)
-      (highlight-symbol-mode 1)))
-  (define-globalized-minor-mode global-highlight-symbol-mode
-    highlight-symbol-mode highlight-symbol-mode-on)
-  (global-highlight-symbol-mode 1))
+  (setq highlight-symbol-idle-delay 0.5))
+
+(declare-function highlight-symbol-mode "highlight-symbol")
+
+(defun highlight-symbol-mode-on ()
+  "Turn on `highlight-symbol-mode' in GUI frames."
+  (when (display-graphic-p)
+    (highlight-symbol-mode 1)))
+
+(define-globalized-minor-mode global-highlight-symbol-mode
+  highlight-symbol-mode highlight-symbol-mode-on
+  :group 'highlight-symbol)
+(global-highlight-symbol-mode 1)
 
 (provide 'my-ui)
 ;;; my-ui.el ends here

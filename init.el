@@ -2,6 +2,13 @@
 ;; NOTE: UI chrome (menu/tool/scroll bars), maximized frame, and GC/startup
 ;; tuning are set in early-init.el so they apply before the first frame draws.
 
+(declare-function face-remap-remove-relative "face-remap")
+(declare-function vterm-send-escape "vterm")
+(declare-function vterm-send-start "vterm")
+(defvar savehist-additional-variables)
+(defvar recentf-max-saved-items)
+(defvar recentf-exclude)
+
 ;; No splash screen please, show buffer directly
 (setq inhibit-startup-message t)
 
@@ -212,6 +219,16 @@ new one (named NAME#N via `my/vterm-next-name'-style numbering)."
             (my/vterm-open (format "%s#%d" name n)))))))
   (global-set-key (kbd "C-c t") #'my/vterm)
 
+  (defun my/vterm--always-restore-keymap (orig)
+    "Around advice for `vterm--exit-copy-mode': always restore `vterm-mode-map'."
+    (condition-case err
+        (funcall orig)
+      (error
+       (use-local-map vterm-mode-map)
+       (vterm-send-start)
+       (message "vterm copy-mode exit error (keymap restored): %s"
+                (error-message-string err)))))
+
   ;; Make ESC act as the Meta prefix inside vterm, so `ESC x' runs Emacs's
   ;; `execute-extended-command' (M-x) instead of being forwarded to the shell
   ;; (zsh's `execute:' widget).  By default vterm binds [escape] to
@@ -231,14 +248,7 @@ new one (named NAME#N via `my/vterm-next-name'-style numbering)."
     ;; is already off, leaving no local keymap: every key then hits the global
     ;; map ("Buffer is read-only") and C-c C-t is undefined.  Catch the error,
     ;; finish the exit ourselves, and log it so the cause stays visible.
-    (define-advice vterm--exit-copy-mode (:around (orig) always-restore-keymap)
-      (condition-case err
-          (funcall orig)
-        (error
-         (use-local-map vterm-mode-map)
-         (vterm-send-start)
-         (message "vterm copy-mode exit error (keymap restored): %s"
-                  (error-message-string err)))))
+    (advice-add 'vterm--exit-copy-mode :around #'my/vterm--always-restore-keymap)
     ;; Whole-frame redraws for Claude Code, Claude-friendly keys and alerts
     ;; from background agents: settings/my-vterm.el.
     (require 'my-vterm)))
@@ -345,10 +355,12 @@ new one (named NAME#N via `my/vterm-next-name'-style numbering)."
 ;; so each block reads as a distinct card.  Applied only while presenting.
 (defface my/org-present-block
   '((t :background "#1b2436" :extend t))
-  "Body background for source blocks while presenting.")
+  "Body background for source blocks while presenting."
+  :group 'org-faces)
 (defface my/org-present-block-delim
   '((t :background "#141b29" :foreground "#5b6b8c" :extend t))
-  "Begin/end line background for source blocks while presenting.")
+  "Begin/end line background for source blocks while presenting."
+  :group 'org-faces)
 
 (defvar-local my/org-present--cookies nil
   "Face remaps to undo when the presentation stops.")
